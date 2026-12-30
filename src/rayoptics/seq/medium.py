@@ -7,6 +7,7 @@
 
 .. codeauthor: Michael J. Hayford
 """
+import ast
 import json
 import difflib
 import logging
@@ -165,6 +166,42 @@ def decode_medium(*inputs, print_errors=True, **kwargs) -> om.OpticalMedium:
     return mat
 
 
+# what a string in a .smx file can call to create a replacement glass
+_replacement_glass_calls = {
+    'om.Air': om.Air,
+    'om.ConstantIndex': om.ConstantIndex,
+    'om.InterpolatedMedium': om.InterpolatedMedium,
+    'mg.ModelGlass': mg.ModelGlass,
+    'gfact.create_glass': gfact.create_glass,
+    }
+
+
+def create_replacement_glass(definition) -> om.OpticalMedium:
+    """ create the glass for an entry of a .smx file
+
+    The entry is either a [name, catalog] pair, or a string that creates an 
+    optical medium, e.g. "om.ConstantIndex(1.5, 'my glass')".
+
+    A .smx file next to a lens file is used without asking, so the string isn't 
+    evaluated: it must be one of the calls in `_replacement_glass_calls`, with 
+    literal arguments.
+    """
+    if not isinstance(definition, str):
+        gn, gc = definition
+        return gfact.create_glass(gn, gc)
+
+    try:
+        call = ast.parse(definition.strip(), mode='eval').body
+        create = _replacement_glass_calls[ast.unparse(call.func)]
+        args = [ast.literal_eval(arg) for arg in call.args]
+        kwargs = {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords}
+    except (AttributeError, KeyError, SyntaxError, ValueError) as err:
+        raise ValueError(f"can't create a replacement glass from {definition!r}, "
+                         "it should be a call with literal arguments to one of "
+                         f"{', '.join(_replacement_glass_calls)}") from err
+    return create(*args, **kwargs)
+
+
 # --- glass finder base class
 class GlassHandlerBase():
     """Base class for glass matching capability.
@@ -175,12 +212,13 @@ class GlassHandlerBase():
     glass is instantiated and entered into the model. Searching includes the 
     custom_glass_registry from the `opticalglass` package. If the glass cannot
     be found, a search for a .smx file of the same name as the model file is 
-    made. If found, it is a JSON file with a dict that provides an eval() 
-    string to create an instance to replace the missing glass name. If this 
+    made. If found, it is a JSON file with a dict that provides a [name, catalog] 
+    pair or a string to create an instance to replace the missing glass name, 
+    see :func:`create_replacement_glass`. If this 
     file isn't found, it is created and contains a JSON template of a dict that 
     has the missing glass names as keys; the values are the number of times the 
     glass occurs in the file. These values should be replaced with the desired
-    eval() string to create a replacement glass.
+    pair or string to create a replacement glass.
 
     Subclasses, e.g. used for different importers, should implement a single
     method that can be called during the import process to return a glass
@@ -204,12 +242,7 @@ class GlassHandlerBase():
             with filename.open('r') as file:
                 glasses_not_found = json.load(file)
             for name, val in glasses_not_found.items():
-                if len(val) == 2:  # call create_glass with name and catalog
-                    gn, gc = val
-                    mat = gfact.create_glass(gn, gc)
-                else:  # eval code to create a new glass instance
-                    mat = eval(val)
-                gfact.register_glass(mat)
+                gfact.register_glass(create_replacement_glass(val))
         return glasses_not_found
 
     def save_replacements(self):
@@ -258,12 +291,7 @@ class GlassHandlerBase():
 
         else:  # create a new instance of the replacement glass
             if name in self.glasses_not_found:
-                val = self.glasses_not_found[name]
-                if len(val) == 2:  # call create_glass with name and catalog
-                    gn, gc = val
-                    medium = gfact.create_glass(gn, gc)
-                else:  # eval code to create a new glass instance
-                    medium = eval(self.glasses_not_found[name])
+                medium = create_replacement_glass(self.glasses_not_found[name])
                 gfact.register_glass(medium)
             else:
                 medium = None
